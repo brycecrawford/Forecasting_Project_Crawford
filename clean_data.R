@@ -41,3 +41,50 @@ autoplot(pdx_monthly, PASSENGERS) +
 # Creating data set for forecasting
 dir.create("Data/clean", showWarnings = FALSE)
 write_csv(pdx_monthly, "Data/clean/pdx_monthly.csv")
+
+#importing data set used as predictors
+
+# Gulf Coast Jet Fuel Spot Price per gallon (AVG)
+fuel_price <- read_csv("Data/DJFUELUSGULF.csv") |> 
+  rename(date = observation_date,
+         price = "DJFUELUSGULF") |> 
+  mutate(date = yearmonth(date)) |> 
+  as_tsibble(index = date)
+has_gaps(fuel_price)
+
+autoplot(fuel_price, price)
+
+# Portland Unemployment rate (not seasonally adjusted)
+port_unemp <- read_csv("Data/PORT941UR.csv") |> 
+  rename(date = "observation_date",
+         unemp_rate = "PORT941UR") |> 
+  mutate(date = yearmonth(date)) |> 
+  filter(date >= yearmonth("1991 Jan")) |> 
+  as_tsibble(index = date) 
+has_gaps(port_unemp)
+sum(is.na(port_unemp$unemp_rate))
+
+port_unemp <- port_unemp |> 
+  model(ARIMA(unemp_rate)) |> 
+  interpolate(port_unemp)
+autoplot(port_unemp, unemp_rate)
+
+#University of Michigan Consumer Sentiment Survey Table 8: Expected change in financial situation in one year
+us_sentiment <- read_csv("Data/sca-table8-on-2026-Nov-28.csv", skip = 1 ) |> 
+  mutate( date = yearmonth(make_date(Year, Month))) |> 
+  select(date, Relative, "Better Off", Worse) |> 
+  filter(date >= yearmonth("1991 Jan")) |> 
+  tsibble(index = date)
+
+has_gaps(us_sentiment)
+sum(is.na(us_sentiment$date))
+autoplot(us_sentiment, Relative)
+
+#joining predictor variables to target variable dataset
+full_raw <- pdx_monthly |>
+  full_join(port_unemp, by = "date") |>
+  full_join(fuel_price, by = "date") |>
+  full_join(us_sentiment, by = "date")
+
+
+  
