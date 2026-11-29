@@ -1,4 +1,4 @@
-pacman::p_load(tidyverse,fpp3, scales)
+pacman::p_load(tidyverse,fpp3, scales,feasts,stats)
 
 # creating file path to data folder
 folder <- "Data"
@@ -120,3 +120,20 @@ full_clean <- full_raw |>
   filter(date >= yearmonth("2005 Jan"))
 
 write_csv(full_clean, "Data/clean/full_clean.csv")
+
+# Seasonality
+gg_season(full_clean, PASSENGERS)
+gg_subseries(full_clean, PASSENGERS)
+
+stl_decomp <- full_clean |> 
+  filter(!is.na(PASSENGERS))
+
+
+stl_decomp |> 
+  model(STL(PASSENGERS)) |> 
+  components() |> 
+  autoplot()
+
+features_decomp <- full_clean |> 
+  filter(!is.na(PASSENGERS))  |> 
+  features(PASSENGERS, feat_stl)
