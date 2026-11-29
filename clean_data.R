@@ -72,7 +72,7 @@ autoplot(port_unemp, unemp_rate)
 #University of Michigan Consumer Sentiment Survey Table 8: Expected change in financial situation in one year
 us_sentiment <- read_csv("Data/sca-table8-on-2026-Nov-28.csv", skip = 1 ) |> 
   mutate( date = yearmonth(make_date(Year, Month))) |> 
-  select(date, Relative, "Better Off", Worse) |> 
+  select(date, Relative) |> 
   filter(date >= yearmonth("1991 Jan")) |> 
   tsibble(index = date)
 
@@ -86,5 +86,37 @@ full_raw <- pdx_monthly |>
   full_join(fuel_price, by = "date") |>
   full_join(us_sentiment, by = "date")
 
+# Creating a table and formula to display needed lags for each variable
+pass_delay <- 3
 
+predictors <- tibble(
+  predictor = c("price", "unemp_rate", "Relative"),
+  publish_delay = c(0,1,0))
+
+horizons <- c(1,3,6,12)
+
+lag_table <- expand_grid(predictors, h = horizons)
+
+lag_table <- lag_table |> 
+  mutate(min_lag = pmax(0, h - pass_delay + publish_delay))
+
+lag_grid <- lag_table |> 
+  select(predictor, h, min_lag) |> 
+  pivot_wider(names_from = predictor, values_from = min_lag)
+
+lags_needed <- lag_table |> 
+  filter(min_lag > 0) |>            # lag 0 = original column, skip it
+  distinct(predictor, min_lag)      # drop repeats
+
+for (i in seq_len(nrow(lags_needed))) {
+  pred <- lags_needed$predictor[i]
+  k    <- lags_needed$min_lag[i]
+  new_name <- paste0(pred, "_lag", k)
   
+  full_raw[[new_name]] <- lag(full_raw[[pred]], k)
+}
+
+full_clean <- full_raw |> 
+  filter(date >= yearmonth("2005 Jan"))
+
+write_csv(full_clean, "Data/clean/full_clean.csv")
