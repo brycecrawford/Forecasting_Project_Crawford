@@ -95,19 +95,16 @@ predictors <- tibble(
 
 horizons <- c(1,3,6,12)
 
+# Computing minimum lags needed for each predictor variable
 lag_table <- expand_grid(predictors, h = horizons)
-
 lag_table <- lag_table |> 
   mutate(min_lag = pmax(0, h - pass_delay + publish_delay))
-
 lag_grid <- lag_table |> 
   select(predictor, h, min_lag) |> 
   pivot_wider(names_from = predictor, values_from = min_lag)
-
 lags_needed <- lag_table |> 
   filter(min_lag > 0) |>            # lag 0 = original column, skip it
   distinct(predictor, min_lag)      # drop repeats
-
 for (i in seq_len(nrow(lags_needed))) {
   pred <- lags_needed$predictor[i]
   k    <- lags_needed$min_lag[i]
@@ -117,23 +114,27 @@ for (i in seq_len(nrow(lags_needed))) {
 }
 
 full_clean <- full_raw |> 
+  mutate(log_pass = log(PASSENGERS)) |>
   filter(date >= yearmonth("2005 Jan"))
 
 write_csv(full_clean, "Data/clean/full_clean.csv")
 
-# Seasonality
-gg_season(full_clean, PASSENGERS)
-gg_subseries(full_clean, PASSENGERS)
-
+# Decomposing time series
+gg_season(full_clean, log_pass)
+gg_subseries(full_clean, log_pass)
 stl_decomp <- full_clean |> 
-  filter(!is.na(PASSENGERS))
-
-
+  filter(!is.na(log_pass))
 stl_decomp |> 
-  model(STL(PASSENGERS)) |> 
+  model(STL(log_pass, robust = TRUE)) |> 
   components() |> 
   autoplot()
 
+#Computing stl for non_logged PASSENGERS
 features_decomp <- full_clean |> 
   filter(!is.na(PASSENGERS))  |> 
   features(PASSENGERS, feat_stl)
+
+#Computing stl for logged PASSENGERS
+features_decomp_log <- full_clean |> 
+  filter(!is.na(log_pass))  |> 
+  features(log_pass, feat_stl)
