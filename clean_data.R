@@ -217,3 +217,87 @@ accuracy(bench_pass, pass_data, by = c(".model", "h")) |>
   select(.model, h, RMSE, MAE, MASE) |> 
   arrange(h, RMSE) |> 
   kable(digits = 3, caption = "Forecast Accuracy of Benchmark Models for PDX Passengers")
+
+#Creating a table of inputs for ARIMA model
+inputs <- full_clean |> 
+  as_tibble() |> 
+  select(date, price, Relative, unemp_rate, starts_with("covid"), contains("_lag"))
+future_12 <- new_data(cv_data,12) |> 
+  left_join(inputs, by = "date")
+
+# Computing ARIMA characteristics
+arima_full <- pass_data |> 
+  model(arima = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery))
+
+report(arima_full)
+
+#ARIMA model with covid phase dummies
+cv_arima_fc <- cv_data |> 
+  model(
+    arima = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery)) 
+ 
+cv_arima_fc <- cv_arima_fc |> 
+  forecast(new_data = future_12)
+
+#Scoring ARIMA model
+cv_arima_fc <- cv_arima_fc |> 
+  group_by(.id, .model) |> 
+  mutate(h = row_number()) |> 
+  ungroup() |> 
+  as_fable(response = "PASSENGERS", distribution = PASSENGERS)
+
+accuracy(cv_arima_fc, pass_data, by = c(".model", "h")) |> 
+  filter(h %in% c(1, 3, 6, 12))
+
+#Dynamic regression model 1 month ahead with ARIMA and predictors
+future_1 <- new_data(cv_data, 1) |> 
+  left_join(inputs, by = "date")
+
+cv_dyn1_fc <- cv_data |> 
+  model(dynreg_h1 = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery + price +
+                            unemp_rate + Relative)) |> 
+  forecast(new_data = future_1)
+
+#Dynamic regression model 3 months ahead with ARIMA and predictors
+future_3 <- new_data(cv_data, 3) |> 
+  left_join(inputs, by = "date") 
+
+cv_dyn3_fc <- cv_data |> 
+  model(dynreg_h3 = ARIMA(log(PASSENGERS) ~ covid_onset+ covid_collapse + covid_recovery + price +
+                            unemp_rate_lag1 + Relative)) |> 
+  forecast(new_data = future_3) 
+
+#Dynamic regression model 6 months ahead with ARIMA and predictors
+future_6 <- new_data(cv_data, 6) |> 
+  left_join(inputs, by = "date")
+
+cv_dyn6_fc <- cv_data |> 
+  model(dynreg_h6 = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery +
+                            price_lag3 + Relative_lag3 + unemp_rate_lag4)) |> 
+  forecast(new_data = future_6)
+
+#Dynamic regression model 12 months ahead with ARIMA and predictors
+future_12 <- new_data(cv_data, 12) |>
+  left_join(inputs, by = "date")
+
+cv_dyn12_fc <- cv_data |> 
+  model(dynreg_h12 = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery +
+                             price_lag9 + Relative_lag9 + unemp_rate_lag10)) |> 
+  forecast(new_data = future_12)
+
+# Reporting accuracy of dynamic regression models
+label_h <- function(fc) {
+  fc |> 
+    group_by(.id, .model) |> 
+    mutate(h = row_number()) |> 
+    ungroup() |> 
+    as_fable(response = "PASSENGERS", distribution = PASSENGERS)
+}
+dyn_acc <- bind_rows(
+  accuracy(label_h(cv_dyn1_fc),  pass_data, by = c(".model", "h")) |> filter(h == 1),
+  accuracy(label_h(cv_dyn3_fc),  pass_data, by = c(".model", "h")) |> filter(h == 3),
+  accuracy(label_h(cv_dyn6_fc),  pass_data, by = c(".model", "h")) |> filter(h == 6),
+  accuracy(label_h(cv_dyn12_fc), pass_data, by = c(".model", "h")) |> filter(h == 12)
+)
+
+dyn_acc |> select(.model, h, ME, RMSE, MAE, MAPE)
