@@ -1,4 +1,4 @@
-pacman::p_load(tidyverse,fpp3, scales,feasts,stats)
+pacman::p_load(tidyverse,fpp3, scales,feasts,stats, lubridate, knitr)
 
 # creating file path to data folder
 folder <- "Data"
@@ -138,3 +138,82 @@ features_decomp <- full_clean |>
 features_decomp_log <- full_clean |> 
   filter(!is.na(log_pass))  |> 
   features(log_pass, feat_stl)
+
+remainder_log <- full_clean |> 
+  filter(!is.na(log_pass)) |> 
+  model(STL(log_pass, robust = TRUE)) |> 
+  components() |> 
+  select(date, remainder) |> 
+  mutate(remainder = round(remainder, 3))
+autoplot(remainder_log, remainder)
+
+# Calculating Standard deviation of remainder for logged passengers before COVID
+normal_sd <- remainder_log |> 
+  as_tibble() |> 
+  filter(date < yearmonth("2020 Jan")) |> 
+  summarize(sd = sd(remainder, na.rm = TRUE)) |> 
+  pull(sd)
+cutoff <- 3 * normal_sd
+
+# Calculating Standard deviation of covid months compared to baseline
+remainder_log |>         # Decomposition artifact 
+  mutate(abnormal = abs(remainder) > cutoff) |> 
+  filter(abnormal) |> 
+  print(n = Inf)
+
+#Calculating ratio of passengers between 2019 to 2020
+full_clean <- full_clean |> 
+  mutate(month = month(date), year = year(date)) 
+base_2019 <- full_clean |> 
+  as_tibble() |> 
+  filter( year == 2019) |> 
+  select(month, base_pass = PASSENGERS)
+full_clean <- full_clean |> 
+  left_join(base_2019, by = "month") |> 
+  mutate(ratio_2019 = PASSENGERS / base_pass) 
+
+#Creating seasonal dummies for each phase of covid spike (onset, collapse, and recovery)
+full_clean <- full_clean |> 
+  mutate(covid_onset = if_else(date == yearmonth( "2020 Mar"), 1, 0),
+         covid_collapse = if_else(date >= yearmonth("2020 Apr") & date <= yearmonth("2021 Feb"), 1, 0),
+         covid_recovery = if_else(date >= yearmonth("2021 Mar") & date <= yearmonth("2021 Jun"), 1, 0))
+
+#ACF
+full_clean |> 
+  filter(!is.na(log_pass)) |> 
+  ACF(log_pass) |> 
+  autoplot()
+
+# Removing the ragged edge from data frame
+pass_data <- full_clean |> 
+  filter(!is.na(PASSENGERS))
+
+#Setting size of training sample
+n_init <- pass_data |> 
+  filter(date <= yearmonth("2022 March")) |> 
+  nrow()
+
+#Creating Cross-Validation Window
+cv_data <- pass_data |> 
+  stretch_tsibble(.init = n_init, .step = 1)
+
+# Forecasting max 12 months ahead using benchmark models (SNAIVE, MEAN, and RW with drift)
+bench_pass <- cv_data |> 
+  model(snaive = SNAIVE(log(PASSENGERS)),
+        mean = MEAN(log(PASSENGERS)),
+        drift = RW(log(PASSENGERS) ~ drift())) |> 
+  forecast( h = 12)
+
+
+bench_pass <- bench_pass |> 
+  group_by(.model, .id) |>
+  mutate(h = row_number()) |> 
+  ungroup() |>
+  as_fable(response = "PASSENGERS", distribution = "PASSENGERS")
+
+#Scoring benchmark models
+accuracy(bench_pass, pass_data, by = c(".model", "h")) |> 
+  filter( h %in% c(1,3,6,12)) |> 
+  select(.model, h, RMSE, MAE, MASE) |> 
+  arrange(h, RMSE) |> 
+  kable(digits = 3, caption = "Forecast Accuracy of Benchmark Models for PDX Passengers")

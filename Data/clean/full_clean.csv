@@ -1,4 +1,4 @@
-date,PASSENGERS,unemp_rate,price,Relative,price_lag3,price_lag9,unemp_rate_lag1,unemp_rate_lag4,unemp_rate_lag10,Relative_lag3,Relative_lag9,Log_Pass
+date,PASSENGERS,unemp_rate,price,Relative,price_lag3,price_lag9,unemp_rate_lag1,unemp_rate_lag4,unemp_rate_lag10,Relative_lag3,Relative_lag9,log_pass
 2005 Jan,447099,6.4,1.342,133,1.514,0.975,6.5,6.8,7.5,127,132,13.010535325583472
 2005 Feb,422571,6.3,1.325,127,1.331,1.09,6.4,6.7,7.4,124,125,12.95411275899827
 2005 Mar,516828,6.2,1.556,130,1.217,1.031,6.3,6.6,7.2,130,130,13.155465409549432
