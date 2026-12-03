@@ -175,7 +175,8 @@ full_clean <- full_clean |>
 #Creating seasonal dummies for each phase of covid spike (onset, collapse, and recovery)
 full_clean <- full_clean |> 
   mutate(covid_onset = if_else(date == yearmonth( "2020 Mar"), 1, 0),
-         covid_collapse = if_else(date >= yearmonth("2020 Apr") & date <= yearmonth("2021 Feb"), 1, 0),
+         covid_collapse = if_else(date >= yearmonth("2020 Apr") & date <= yearmonth("2020 Jun"), 1, 0),
+         covid_plateau = ifelse(date >= yearmonth("2020 Jul") & date <= yearmonth("2021 Feb"), 1, 0),
          covid_recovery = if_else(date >= yearmonth("2021 Mar") & date <= yearmonth("2021 Jun"), 1, 0))
 
 #ACF
@@ -227,14 +228,14 @@ future_12 <- new_data(cv_data,12) |>
 
 # Computing ARIMA characteristics
 arima_full <- pass_data |> 
-  model(arima = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery))
+  model(arima = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery + covid_plateau))
 
 report(arima_full)
 
 #ARIMA model with covid phase dummies
 cv_arima_fc <- cv_data |> 
   model(
-    arima = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery)) 
+    arima = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery + covid_plateau)) 
  
 cv_arima_fc <- cv_arima_fc |> 
   forecast(new_data = future_12)
@@ -254,7 +255,7 @@ future_1 <- new_data(cv_data, 1) |>
   left_join(inputs, by = "date")
 
 cv_dyn1_fc <- cv_data |> 
-  model(dynreg_h1 = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery + price +
+  model(dynreg_h1 = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery + covid_plateau + price +
                             unemp_rate + Relative)) |> 
   forecast(new_data = future_1)
 
@@ -263,7 +264,7 @@ future_3 <- new_data(cv_data, 3) |>
   left_join(inputs, by = "date") 
 
 cv_dyn3_fc <- cv_data |> 
-  model(dynreg_h3 = ARIMA(log(PASSENGERS) ~ covid_onset+ covid_collapse + covid_recovery + price +
+  model(dynreg_h3 = ARIMA(log(PASSENGERS) ~ covid_onset+ covid_collapse + covid_recovery + covid_plateau + price +
                             unemp_rate_lag1 + Relative)) |> 
   forecast(new_data = future_3) 
 
@@ -272,7 +273,7 @@ future_6 <- new_data(cv_data, 6) |>
   left_join(inputs, by = "date")
 
 cv_dyn6_fc <- cv_data |> 
-  model(dynreg_h6 = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery +
+  model(dynreg_h6 = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery + covid_plateau +
                             price_lag3 + Relative_lag3 + unemp_rate_lag4)) |> 
   forecast(new_data = future_6)
 
@@ -281,7 +282,7 @@ future_12 <- new_data(cv_data, 12) |>
   left_join(inputs, by = "date")
 
 cv_dyn12_fc <- cv_data |> 
-  model(dynreg_h12 = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery +
+  model(dynreg_h12 = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery + covid_plateau +
                              price_lag9 + Relative_lag9 + unemp_rate_lag10)) |> 
   forecast(new_data = future_12)
 
