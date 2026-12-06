@@ -216,7 +216,6 @@ bench_pass <- cv_data |>
         drift = RW(log(PASSENGERS) ~ drift())) |> 
   forecast( h = 12)
 
-
 bench_pass <- bench_pass |> 
   group_by(.model, .id) |>
   mutate(h = row_number()) |> 
@@ -233,6 +232,7 @@ accuracy(bench_pass, pass_data, by = c(".model", "h")) |>
 #Creating a table of inputs for ARIMA model
 inputs <- full_clean |> 
   as_tibble() |> 
+  mutate(price = price^2) |> 
   select(date, price, Relative, unemp_rate, pay_yoy, starts_with("covid"), contains("_lag"))
 future_12 <- new_data(cv_data,12) |> 
   left_join(inputs, by = "date")
@@ -317,41 +317,42 @@ dyn_acc |> select(.model, h, ME, RMSE, MAE, MAPE)
 
 # Running dynamic regression model replacing unemployment_rate with non_farm payroll in Portland/Vancouver
 cv_dyn1_fc_p <- cv_data |> 
-  model(dynreg_h1 = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery + covid_plateau + price +
+  model(dynreg_h1_p = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery + covid_plateau + price +
                             pay_yoy + Relative)) |> 
   forecast(new_data = future_1)
 
 #Dynamic regression model 3 months ahead with ARIMA and predictors
 cv_dyn3_fc_p <- cv_data |> 
-  model(dynreg_h3 = ARIMA(log(PASSENGERS) ~ covid_onset+ covid_collapse + covid_recovery + covid_plateau + price +
+  model(dynreg_h3_p = ARIMA(log(PASSENGERS) ~ covid_onset+ covid_collapse + covid_recovery + covid_plateau + price +
                             pay_yoy_lag1 + Relative)) |> 
   forecast(new_data = future_3) 
 
 #Dynamic regression model 6 months ahead with ARIMA and predictors
 cv_dyn6_fc_p <- cv_data |> 
-  model(dynreg_h6 = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery + covid_plateau +
+  model(dynreg_h6_p = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery + covid_plateau +
                             price_lag3 + Relative_lag3 + pay_yoy_lag4)) |> 
   forecast(new_data = future_6)
 
 #Dynamic regression model 12 months ahead with ARIMA and predictors
 cv_dyn12_fc_p <- cv_data |> 
-  model(dynreg_h12 = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery + covid_plateau +
+  model(dynreg_h12_p = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery + covid_plateau +
                              price_lag9 + Relative_lag9 + pay_yoy_lag10)) |> 
   forecast(new_data = future_12)
 
 
-dyn_acc <- bind_rows(
+
+dyn_acc_p <- bind_rows(
   accuracy(label_h(cv_dyn1_fc_p),  pass_data, by = c(".model", "h")) |> filter(h == 1),
   accuracy(label_h(cv_dyn3_fc_p),  pass_data, by = c(".model", "h")) |> filter(h == 3),
   accuracy(label_h(cv_dyn6_fc_p),  pass_data, by = c(".model", "h")) |> filter(h == 6),
   accuracy(label_h(cv_dyn12_fc_p), pass_data, by = c(".model", "h")) |> filter(h == 12)
 )
 
-dyn_acc |> select(.model, h, ME, RMSE, MAE, MAPE)
+dyn_acc_p |> select(.model, h, ME, RMSE, MAE, MAPE)
 
 
 #Fitting a lasso model 
-grid <- 10^seq(2, -3, length.out = 60)
+grid <- 10^seq(4, -4, length.out = 80)
 covid_col <- c("covid_onset", "covid_collapse", "covid_plateau", "covid_recovery")
 pub_delay <- c("price" = 0, "Relative" = 0, "unemp_rate" = 1, "pay_yoy" = 1)
 
@@ -359,6 +360,7 @@ pub_delay <- c("price" = 0, "Relative" = 0, "unemp_rate" = 1, "pay_yoy" = 1)
 # Year over year growth
 build_X <- function(hz, n_lags = 12) {
   b <- full_clean |> 
+    as_tibble() |> 
     mutate(growth = log_pass - lag(log_pass, 12),   # NEW target: growth vs. same month last year
            base12 = lag(log_pass, 12))              # last year's level, to convert back later
   
@@ -394,6 +396,21 @@ build_X <- function(hz, n_lags = 12) {
   list(X = X_all[keep, ], y = feats$growth[keep],
        base12 = feats$base12[keep], dates = feats$date[keep])
 }
+
+tune_lambda <- function(d, alpha) {
+  has_y <- !is.na(d$y)
+  train <- has_y & d$dates <  yearmonth("2017 Jan")
+  val   <- has_y & d$dates >= yearmonth("2017 Jan") & d$dates < yearmonth("2020 Jan")
+  pf    <- if_else(str_detect(colnames(d$X), "^covid"), 0, 1)   # don't shrink COVID dummies
+  
+  fit  <- glmnet(d$X[train, ], d$y[train], alpha = alpha, lambda = grid, penalty.factor = pf)
+  pred <- predict(fit, newx = d$X[val, ])                # predictions for every λ
+  rmse <- sqrt(colMeans((pred - d$y[val])^2))            # validation RMSE per λ
+  
+  best <- grid[which.min(rmse)]
+  if (best %in% range(grid)) warning("Best lambda is at the edge of the grid. Widen it.")
+  best
+}
 cv_glmnet <- function(hz, alpha, lambda, origins) {
   d  <- build_X(hz)
   pf <- if_else(str_detect(colnames(d$X), "^covid"), 0, 1)
@@ -416,11 +433,149 @@ cv_glmnet <- function(hz, alpha, lambda, origins) {
 
 origins <- yearmonth("2022 Mar") + 0:60   # same origins as your other models; extra ones are skipped
 
-d6        <- build_X(6)
-lam_lasso <- tune_lambda(d6, alpha = 1)
-lasso_h6  <- cv_glmnet(6, alpha = 1, lambda = lam_lasso, origins = origins)
+#Creating list of lasso outputs per horizon(feature matrix, growth target, passengers counts 12 months prior, and dates)
+
+#Horizon 1 lasso inputs 
+d1 <- build_X(1)
+lam1 <- tune_lambda(d1, alpha = 1)
+lasso_h1 <- cv_glmnet(1, alpha = 1, lambda = lam1, origins = origins)
+
+lasso_h1 |> 
+  summarise(RMSE = sqrt(mean((actual - forecast)^2)),
+            MAE  = mean(abs(actual - forecast)),
+            ME   = mean(actual - forecast))
+
+#Horizon 3 lasso
+d3 <- build_X(3)
+lam3 <- tune_lambda(d3, alpha = 1)
+lasso_h3 <- cv_glmnet(3, alpha = 1, lambda = lam3, origins = origins)
+
+lasso_h3 |> 
+  summarise(RMSE = sqrt(mean((actual - forecast)^2)),
+            MAE  = mean(abs(actual - forecast)),
+            ME   = mean(actual - forecast))
+
+#Lasso inputs for horizon 6
+d6 <- build_X(6)
+lam6 <- tune_lambda(d6, alpha = 1)
+lasso_h6 <- cv_glmnet(6, alpha = 1, lambda = lam6, origins = origins)
 
 lasso_h6 |> 
   summarise(RMSE = sqrt(mean((actual - forecast)^2)),
             MAE  = mean(abs(actual - forecast)),
             ME   = mean(actual - forecast))
+
+#Horizon 12 lasso
+d12 <- build_X(12)
+lam12 <- tune_lambda(d12, alpha = 1)
+lasso_h12 <- cv_glmnet(12, alpha = 1, lambda = lam12, origins = origins)
+
+lasso_h12 |> 
+  summarize(RMSE = sqrt(mean((actual - forecast)^2)),
+            MAE = mean(abs(actual - forecast)),
+            ME = mean(actual - forecast))
+
+
+# Reporting lasso for all time horizons
+lasso_acc <- bind_rows(lasso_h1, lasso_h3, lasso_h6, lasso_h12) |> 
+  group_by(h) |> 
+  summarise(RMSE = sqrt(mean((actual - forecast)^2)),
+            MAE  = mean(abs(actual - forecast)),
+            ME   = mean(actual - forecast),
+            n    = n())
+
+#Running Ridge Model for each time horizon
+
+#Ridge Horizon 1
+rlam1 <- tune_lambda(d1, alpha = 0)
+ridge_h1 <- cv_glmnet(1, alpha = 0, lambda = rlam1, origins = origins)
+
+ridge_h1 |> 
+  summarise(RMSE = sqrt(mean((actual - forecast)^2)),
+            MAE = mean(abs(actual - forecast)),
+            ME = mean(actual - forecast))
+
+#Ridge Horizon 3 
+rlam3 <- tune_lambda(d3, alpha = 0)
+ridge_h3 <- cv_glmnet(3, alpha = 0, lambda = rlam3, origins = origins)
+
+ridge_h3 |> 
+  summarize(RMSE = sqrt(mean((actual - forecast)^2)),
+            MAE = mean(abs(actual - forecast)),
+            ME = mean(actual - forecast))
+
+#Ridge Horizon 6
+rlam6 <- tune_lambda(d6, alpha = 0)
+ridge_h6 <- cv_glmnet(6, alpha = 0, lambda = rlam6, origins = origins)
+
+ridge_h6 |> 
+  summarize(RMSE = sqrt(mean((actual - forecast)^2)),
+            MAE = mean(abs(actual - forecast)),
+            ME = mean(actual - forecast))
+
+#Ridge Horizon 12
+rlam12 <- tune_lambda(d12, alpha = 0)
+ridge_h12 <- cv_glmnet(12, alpha = 0, lambda = rlam12, origins = origins)
+
+ridge_h12 |> 
+  summarize(RMSE = sqrt(mean((actual - forecast)^2)),
+            MAE = mean(abs(actual - forecast)),
+            ME = mean(actual - forecast))
+
+ridge_acc <- bind_rows(ridge_h1, ridge_h3, ridge_h6, ridge_h12) |> 
+    group_by(h) |> 
+    summarise(RMSE = sqrt(mean((actual - forecast)^2)),
+              MAE  = mean(abs(actual - forecast)),
+              ME   = mean(actual - forecast),
+              n    = n())
+
+# Recap of metrics
+keep_h <- c(1, 3, 6, 12)
+
+snaive_acc <- accuracy(bench_pass, pass_data, by = c(".model", "h")) |> 
+  filter(.model == "snaive", h %in% keep_h) |> 
+  select(.model, h, RMSE, MAE)
+
+arima_acc <- accuracy(cv_arima_fc, pass_data, by = c(".model", "h")) |> 
+  filter(h %in% keep_h) |> 
+  select(.model, h, RMSE, MAE)
+
+dyn_acc2 <- dyn_acc |> 
+  mutate(.model = "dynreg") |> 
+  select(.model, h, RMSE, MAE)
+
+dyn_acc_p2 <- dyn_acc_p |> 
+  mutate(.model = "dynreg_p") |> 
+  select(.model, h, RMSE, MAE)
+
+lasso_acc2 <- lasso_acc |> 
+  mutate(.model = "lasso") |> 
+  select(.model, h, RMSE, MAE)
+
+ridge_acc2 <- ridge_acc |> 
+  mutate(.model = "ridge") |> 
+  select(.model, h, RMSE, MAE)
+
+#Table of RMSE and MAE of SNAIVE, ARIMA, Dynamic regression(unemp_rate), dynamic regression(pay_yoy), and lasso
+all_acc <- bind_rows(snaive_acc, arima_acc, dyn_acc2, dyn_acc_p2, lasso_acc2, ridge_acc2)
+all_acc |> 
+  pivot_wider(id_cols = h, names_from = .model, values_from = c(RMSE, MAE),
+              names_glue = "{.model} {.value}") |> 
+  arrange(h) |> 
+  kable(digits = 0, format.args = list(big.mark = ","),
+               caption = "Cross-validated forecast accuracy by horizon (passengers per month)")
+
+#Models accuracy relative to the seasonal naive benchmark (below 1 = better)
+all_acc |> 
+  group_by(h) |> 
+  mutate(RMSE_rel = RMSE / RMSE[.model == "snaive"],
+         MAE_rel  = MAE  / MAE[.model == "snaive"]) |> 
+  ungroup() |> 
+  select(.model, h, RMSE_rel, MAE_rel) |> 
+  pivot_wider(id_cols = h, names_from = .model, values_from = c(RMSE_rel, MAE_rel),
+              names_glue = "{.model} {.value}") |> 
+  arrange(h) |> 
+  kable(digits = 2, caption = "Accuracy relative to the seasonal naive benchmark (below 1 = better)")
+
+
+#Diebold-Mariano Test
