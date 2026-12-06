@@ -1,11 +1,12 @@
-pacman::p_load(tidyverse,fpp3, scales,feasts,stats, lubridate, knitr)
+pacman::p_load(tidyverse,fpp3, scales,feasts,stats, lubridate, knitr, glmnet)
 
 # creating file path to data folder
 folder <- "Data"
 
+
 files <- list.files(folder, pattern = "^T_T100D.*\\.csv$", full.names = TRUE)
 
-# Loading in data files
+# Loading in passenger data files
 read_one <- function(path) {
   read_csv(path, col_types = cols(.default = col_character())) |> 
     select(-starts_with("...")) |> 
@@ -43,6 +44,14 @@ dir.create("Data/clean", showWarnings = FALSE)
 write_csv(pdx_monthly, "Data/clean/pdx_monthly.csv")
 
 #importing data set used as predictors
+
+# Reading in the payment data
+port_pay <- read_csv("Data/PORT941NA.csv") |> 
+  mutate(date = yearmonth(observation_date),
+         pay_yoy = 100 * (PORT941NA / lag(PORT941NA, 12) -1)) |> 
+  select(date, pay_yoy) |> 
+  group_by(date) |> 
+  as_tsibble(index = date)
 
 # Gulf Coast Jet Fuel Spot Price per gallon (AVG)
 fuel_price <- read_csv("Data/DJFUELUSGULF.csv") |> 
@@ -84,14 +93,15 @@ autoplot(us_sentiment, Relative)
 full_raw <- pdx_monthly |>
   full_join(port_unemp, by = "date") |>
   full_join(fuel_price, by = "date") |>
-  full_join(us_sentiment, by = "date")
+  full_join(us_sentiment, by = "date") |> 
+  full_join(port_pay, by = "date")
 
 # Creating a table and formula to display needed lags for each variable
 pass_delay <- 3
 
 predictors <- tibble(
-  predictor = c("price", "unemp_rate", "Relative"),
-  publish_delay = c(0,1,0))
+  predictor = c("price", "unemp_rate", "Relative", "pay_yoy"),
+  publish_delay = c(0,1,0,1))
 
 horizons <- c(1,3,6,12)
 
@@ -187,7 +197,8 @@ full_clean |>
 
 # Removing the ragged edge from data frame
 pass_data <- full_clean |> 
-  filter(!is.na(PASSENGERS))
+  filter(!is.na(PASSENGERS)) |> 
+  mutate(price = price^2)
 
 #Setting size of training sample
 n_init <- pass_data |> 
@@ -215,14 +226,14 @@ bench_pass <- bench_pass |>
 #Scoring benchmark models
 accuracy(bench_pass, pass_data, by = c(".model", "h")) |> 
   filter( h %in% c(1,3,6,12)) |> 
-  select(.model, h, RMSE, MAE, MASE) |> 
+  select(.model, h, RMSE, MAE, MASE, ME) |> 
   arrange(h, RMSE) |> 
   kable(digits = 3, caption = "Forecast Accuracy of Benchmark Models for PDX Passengers")
 
 #Creating a table of inputs for ARIMA model
 inputs <- full_clean |> 
   as_tibble() |> 
-  select(date, price, Relative, unemp_rate, starts_with("covid"), contains("_lag"))
+  select(date, price, Relative, unemp_rate, pay_yoy, starts_with("covid"), contains("_lag"))
 future_12 <- new_data(cv_data,12) |> 
   left_join(inputs, by = "date")
 
@@ -302,3 +313,114 @@ dyn_acc <- bind_rows(
 )
 
 dyn_acc |> select(.model, h, ME, RMSE, MAE, MAPE)
+
+
+# Running dynamic regression model replacing unemployment_rate with non_farm payroll in Portland/Vancouver
+cv_dyn1_fc_p <- cv_data |> 
+  model(dynreg_h1 = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery + covid_plateau + price +
+                            pay_yoy + Relative)) |> 
+  forecast(new_data = future_1)
+
+#Dynamic regression model 3 months ahead with ARIMA and predictors
+cv_dyn3_fc_p <- cv_data |> 
+  model(dynreg_h3 = ARIMA(log(PASSENGERS) ~ covid_onset+ covid_collapse + covid_recovery + covid_plateau + price +
+                            pay_yoy_lag1 + Relative)) |> 
+  forecast(new_data = future_3) 
+
+#Dynamic regression model 6 months ahead with ARIMA and predictors
+cv_dyn6_fc_p <- cv_data |> 
+  model(dynreg_h6 = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery + covid_plateau +
+                            price_lag3 + Relative_lag3 + pay_yoy_lag4)) |> 
+  forecast(new_data = future_6)
+
+#Dynamic regression model 12 months ahead with ARIMA and predictors
+cv_dyn12_fc_p <- cv_data |> 
+  model(dynreg_h12 = ARIMA(log(PASSENGERS) ~ covid_onset + covid_collapse + covid_recovery + covid_plateau +
+                             price_lag9 + Relative_lag9 + pay_yoy_lag10)) |> 
+  forecast(new_data = future_12)
+
+
+dyn_acc <- bind_rows(
+  accuracy(label_h(cv_dyn1_fc_p),  pass_data, by = c(".model", "h")) |> filter(h == 1),
+  accuracy(label_h(cv_dyn3_fc_p),  pass_data, by = c(".model", "h")) |> filter(h == 3),
+  accuracy(label_h(cv_dyn6_fc_p),  pass_data, by = c(".model", "h")) |> filter(h == 6),
+  accuracy(label_h(cv_dyn12_fc_p), pass_data, by = c(".model", "h")) |> filter(h == 12)
+)
+
+dyn_acc |> select(.model, h, ME, RMSE, MAE, MAPE)
+
+
+#Fitting a lasso model 
+grid <- 10^seq(2, -3, length.out = 60)
+covid_col <- c("covid_onset", "covid_collapse", "covid_plateau", "covid_recovery")
+pub_delay <- c("price" = 0, "Relative" = 0, "unemp_rate" = 1, "pay_yoy" = 1)
+
+
+# Year over year growth
+build_X <- function(hz, n_lags = 12) {
+  b <- full_clean |> 
+    mutate(growth = log_pass - lag(log_pass, 12),   # NEW target: growth vs. same month last year
+           base12 = lag(log_pass, 12))              # last year's level, to convert back later
+  
+  feats <- b |> select(date, growth, base12, all_of(covid_col))
+  
+  # NEW: COVID dummies from 12 months earlier (the "base effect")
+  for (cc in covid_col) {
+    feats[[paste0(cc, "_l12")]] <- lag(b[[cc]], 12)
+  }
+  
+  # CHANGED: lagged growth instead of lagged levels (newest available is hz months back)
+  for (k in hz:(hz + n_lags - 1)) {
+    feats[[paste0("growth_lag", k)]] <- lag(b$growth, k)
+  }
+  
+  # Predictor lags: unchanged
+  lags_h <- lag_table |> filter(h == .env$hz)
+  for (i in seq_len(nrow(lags_h))) {
+    p <- lags_h$predictor[i]
+    for (k in lags_h$min_lag[i]:(lags_h$min_lag[i] + n_lags - 1)) {
+      feats[[paste0(p, "_lag", k)]] <- lag(b[[p]], k)
+    }
+  }
+  
+  # Month dummies: unchanged
+  months <- model.matrix(~ factor(month(feats$date)))[, -1]
+  colnames(months) <- paste0("m", 2:12)
+  feats <- bind_cols(feats, as_tibble(months))
+  
+  X_all <- feats |> select(-date, -growth, -base12) |> as.matrix()
+  keep  <- complete.cases(X_all)
+  
+  list(X = X_all[keep, ], y = feats$growth[keep],
+       base12 = feats$base12[keep], dates = feats$date[keep])
+}
+cv_glmnet <- function(hz, alpha, lambda, origins) {
+  d  <- build_X(hz)
+  pf <- if_else(str_detect(colnames(d$X), "^covid"), 0, 1)
+  
+  map_dfr(origins, function(o) {
+    target <- o + hz
+    row    <- which(d$dates == target)
+    if (length(row) == 0 || is.na(d$y[row])) return(NULL)
+    
+    train <- !is.na(d$y) & d$dates <= o
+    fit   <- glmnet(d$X[train, ], d$y[train], alpha = alpha, lambda = grid, penalty.factor = pf)
+    pred  <- predict(fit, newx = d$X[row, , drop = FALSE], s = lambda)
+    
+    tibble(origin = o, date = target, h = hz,
+           forecast = exp(d$base12[row] + pred[1]),     # last year's level × predicted growth
+           actual   = exp(d$base12[row] + d$y[row]))    # equals actual passengers
+  })
+}
+
+
+origins <- yearmonth("2022 Mar") + 0:60   # same origins as your other models; extra ones are skipped
+
+d6        <- build_X(6)
+lam_lasso <- tune_lambda(d6, alpha = 1)
+lasso_h6  <- cv_glmnet(6, alpha = 1, lambda = lam_lasso, origins = origins)
+
+lasso_h6 |> 
+  summarise(RMSE = sqrt(mean((actual - forecast)^2)),
+            MAE  = mean(abs(actual - forecast)),
+            ME   = mean(actual - forecast))
