@@ -50,7 +50,8 @@ port_pay <- read_csv("Data/PORT941NA.csv") |>
 fuel_price <- read_csv("Data/DJFUELUSGULF.csv") |>
   rename(date = observation_date,
          price = DJFUELUSGULF) |>
-  mutate(date = yearmonth(date)) |>
+  mutate(date = yearmonth(date),
+         price = log(price, 12)) |>
   as_tsibble(index = date)
 has_gaps(fuel_price)
 autoplot(fuel_price, price)
@@ -59,7 +60,8 @@ autoplot(fuel_price, price)
 port_unemp <- read_csv("Data/PORT941UR.csv") |>
   rename(date = observation_date,
          unemp_rate = PORT941UR) |>
-  mutate(date = yearmonth(date)) |>
+  mutate(date = yearmonth(date),
+         unemp_rate = log(unemp_rate)) |>
   filter(date >= yearmonth("1991 Jan")) |>
   as_tsibble(index = date)
 has_gaps(port_unemp)
@@ -140,7 +142,7 @@ write_csv(full_clean, "Data/clean/full_clean.csv")
 gg_season(full_clean, log_pass)
 gg_subseries(full_clean, log_pass)
 
-# STL decomposition of logged passengers (fit once, reused below)
+# STL decomposition of logged passengers
 stl_comp <- full_clean |>
   filter(!is.na(log_pass)) |>
   model(STL(log_pass, robust = TRUE)) |>
@@ -351,6 +353,21 @@ tune_lambda <- function(d, alpha) {
   best
 }
 
+# Picks lambda by validation RMSE: train before 2017, validate 2017-2019
+tune_lambda <- function(d, alpha) {
+  has_y <- !is.na(d$y)
+  train <- has_y & d$dates <  yearmonth("2017 Jan")
+  val   <- has_y & d$dates >= yearmonth("2017 Jan") & d$dates < yearmonth("2020 Jan")
+  
+  fit  <- glmnet(d$X[train, ], d$y[train], alpha = alpha, lambda = grid, penalty.factor = d$pf)
+  pred <- predict(fit, newx = d$X[val, ])                # predictions for every lambda
+  rmse <- sqrt(colMeans((pred - d$y[val])^2))            # validation RMSE per lambda
+  
+  best <- grid[which.min(rmse)]
+  if (best %in% range(grid)) warning("Best lambda is at the edge of the grid. Widen it.")
+  best
+}
+
 # Expanding-window CV: refit at each origin, forecast hz months ahead
 cv_glmnet <- function(d, hz, alpha, lambda, origins) {
   map_dfr(origins, function(o) {
@@ -419,4 +436,29 @@ all_acc |>
   arrange(h) |>
   kable(digits = 2, caption = "Accuracy relative to the seasonal naive benchmark (below 1 = better)")
 
+# ---- Plotting Residuals ---------------------------------------------------
+glmnet_resid <- function(hz, alpha) {
+  d   <- designs[[as.character(hz)]]
+  ok  <- !is.na(d$y)
+  lam <- tune_lambda(d, alpha)
+  fit <- glmnet(d$X[ok, ], d$y[ok], alpha = alpha, lambda = grid, penalty.factor = d$pf)
+  
+  tibble(date   = d$dates[ok],
+         .resid = d$y[ok] - as.numeric(predict(fit, newx = d$X[ok, ], s = lam))) |>
+    as_tsibble(index = date)
+}
+
+lasso_res <- glmnet_resid(1, alpha = 1)
+ridge_res <- glmnet_resid(1, alpha = 0)
+
+lasso_res |>
+  gg_tsdisplay(.resid, plot_type = "histogram", lag_max = 24) +
+  labs(title = "Lasso residuals (h = 1)")
+
+ridge_res |>
+  gg_tsdisplay(.resid, plot_type = "histogram", lag_max = 24) +
+  labs(title = "Ridge residuals (h = 1)")
+
+lasso_res |> ACF(.resid, lag_max = 24) |> autoplot()
+lasso_res |> features(.resid, ljung_box, lag = 24)
 
