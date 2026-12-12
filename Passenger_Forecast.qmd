@@ -1,0 +1,507 @@
+---
+title: "Forecasting Passenger Traffic at Portland International Airport"
+subtitle: "EC 522 Forecasting Project"
+author:
+  - name: "Bryce Crawford"
+    affiliations:
+      - name: "University of Oregon"
+date: "December 11, 2026"
+abstract: |
+  This paper forecasts monthly passenger traffic at Portland International
+  Airport (PDX) one, three, six and twelve months ahead, using federal T-100 data from
+  January 2005 to July 2026. Seven methods are compared, from a seasonal naive benchmark
+  to ARIMA with COVID-19 indicators, exponential smoothing, dynamic regressions and
+  penalized (lasso and ridge) regressions with lagged economic indicators, using
+  expanding-window cross-validation over April 2022 to July 2026. The seasonal naive
+  forecast proves a strong benchmark, and no model improves on it significantly.
+  However, explicitly modeling the pandemic yields prediction intervals about a quarter
+  as wide as the benchmark's, with coverage above the nominal 80%. Lagged fuel prices,
+  local labor market conditions and consumer sentiment added little improvement.
+format:
+  pdf:
+    number-sections: true
+    geometry: margin=1in
+    fontsize: 11pt
+    fig-pos: "H"
+    include-in-header:
+      text: |
+        \renewcommand*{\titlepagestyle}{empty}
+        \makeatletter
+        \renewcommand{\@maketitle}{%
+          \vspace*{\fill}%
+          \begin{center}%
+            {\usekomafont{title}\huge \@title \par}%
+            \vskip 0.75em%
+            {\usekomafont{subtitle}\@subtitle \par}%
+            \vskip 2em%
+            {\large \@author \par}%
+            \vskip 0.5em%
+            {\large \@date \par}%
+          \end{center}%
+          \vskip 2.5em}
+        \makeatother
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+#| include: false
+pacman::p_load(tidyverse, fpp3, scales, knitr)
+
+# Results saved by clean_data.R (run the script first to refresh them)
+res <- readRDS("output/results.rds")
+list2env(res, envir = environment())
+
+theme_set(theme_minimal(base_size = 10))
+
+# ---- Helpers for numbers quoted in the text --------------------------------
+fmt_k  <- function(x) comma(x, accuracy = 1000)
+rel    <- function(m, hh, metric = "RMSE") {
+  a <- all_acc |> filter(h == hh)
+  a[[metric]][a$.model == m] / a[[metric]][a$.model == "snaive"]
+}
+better <- function(m, hh, metric = "RMSE") percent(1 - rel(m, hh, metric), accuracy = 1)
+worse  <- function(m, hh, metric = "RMSE") percent(rel(m, hh, metric) - 1, accuracy = 1)
+ff     <- function(hh, col) final_forecast[[col]][final_forecast$h == hh]
+dmv    <- function(hh, col) dm_results[[col]][dm_results$h == hh]
+me     <- function(m, hh) all_acc$ME[all_acc$.model == m & all_acc$h == hh]
+iv     <- function(m, hh, col) interval_eval[[col]][interval_eval$.model == m & interval_eval$h == hh]
+
+model_label <- c(snaive = "Seasonal naive", arima = "ARIMA", ets = "ETS",
+                 dynreg = "Dyn. reg. (unemp.)", dynreg_p = "Dyn. reg. (payrolls)",
+                 lasso = "Lasso", ridge = "Ridge")
+
+covid_eff <- tidy(arima_full) |>
+  filter(str_detect(term, "covid")) |>
+  mutate(pct = exp(estimate) - 1)
+ce <- function(term_name) percent(covid_eff$pct[covid_eff$term == term_name], accuracy = 1)
+
+n_total <- nrow(pass_data)
+n_test  <- nrow(filter(pass_data, date > yearmonth("2022 Mar")))
+```
+
+```{=latex}
+\vspace*{\fill}
+\newpage
+```
+
+# Executive Summary {.unnumbered}
+
+**The Target.** How many passengers fly through the Portland International Airport (PDX) over the next year. Passenger traffic is a key metric used in airport operations that drive staffing for TSA checkpoints, airline crews, parking revenue and other airport operations. The goal of this project is to produce a forecast that a manager could act on, alongside the limitations the model and how much to trust it.
+
+**The Forecast.** Using monthly federal data from Jan 2005 to July 2026:
+
+| Month | Forecast (Passengers) | 80% range | Model Used |
+|--------------------|-----------------|--------------------|-----------------|
+| August 2026 (1 month forecast) | `r fmt_k(ff(1, "forecast"))` | `r fmt_k(ff(1, "lower80"))` - `r fmt_k(ff(1, "upper80"))` | `r model_label[ff(1, ".model")]` |
+| October 2026 (3 month forecast) | `r fmt_k(ff(3, "forecast"))` | `r fmt_k(ff(3, "lower80"))` - `r fmt_k(ff(3, "upper80"))` | `r model_label[ff(3, ".model")]` |
+| January 2026 (6 month forecast) | `r fmt_k(ff(6, "forecast"))` | `r fmt_k(ff(6, "lower80"))` - `r fmt_k(ff(6, "upper80"))` | `r model_label[ff(6, ".model")]` |
+| July 2026 (12 month forecast) | `r fmt_k(ff(12, "forecast"))` | `r fmt_k(ff(12, "lower80"))` - `r fmt_k(ff(12, "upper80"))` | `r model_label[ff(12, ".model")]` |
+
+An 80% range means that if conditions stay as they have been since 2022, the true number of passengers should fall inside the range about four times out of five.
+
+**How the models were chosen** Seven forecasting models were tested by "replaying" each one on the last four years. Each model forecasts every month from April 2022 to July 2026 using only the data that would have been available at the time, and its forecasts were compared with actual passenger count that happened. The simplest model, the seasonal naive forecast, which measures the difference between the same month from the year prior. This seasonal naive model was my benchmark due to the reliability of its forecasting with highly seasonal data.
+
+**Findings** 
+
+**Seasonal Naive was hard to beat.** PDX traffic follows an extremely stable seasonal cycle. At 3 and 6 month forecasts, no model beat the seasonal naive model ("Same Month last year").
+
+**Two models were improvements at the ends of the range** An exponential smoothing (ETS) model was 8% more accurate at a one month forecast, and the lasso regression was 16% more accurate at the twelve month forecast. Neither improvement was statistically significant over the four year assessment, so they should be treated as a promising competitor to the benchmark rather than being a proven upgrade.
+
+**Economic indicators tightened intervals.** Jet Fuel Prices, Portland unemployment rate, non-farm payroll, and consumer financial sentiment did not improve forecasts at any horizon, however, their uncertainty ranges were about a quarter as wide as the benchmark's while still containing the actual value more than 80% of the time. The benchmark's ranges were too wide to be considered useful.
+
+**Recommendations.** Forecasts made one to three months ahead, the ARIMA model, which explicitly accounts for the pandemic, forecasts as accurate as any alternative but produces a more useful uncertainty range. For mid-range planning, the benchmark seasonal naive model is more reliable in its point forecasts. For long-term planning, ie. 12 month forecasts, the lasso performs best, and is worth retesting as more post-pandemic data gets recorded. 
+
+**Caveat** None of the mentioned models can anticipate a new shock on the scale of COVID or large airlines pulling out of PDX. The ranges describe normal year-to-year variation, not the mentioned risks.
+
+{{< pagebreak >}}
+
+# Introduction
+
+The Portland International Ariport is the main gateway for Oregon and Southwest Washington, with a noticable increase in traffic in the summer. For a manager or airport operator, knowing the next summer's volume months in advance is crucial in order to be well-prepared. It decides how many lanes to staff, how much inventory to stock, and when to expand.
+
+This report forecasts **domestic passengers boardings at PDX** at four different horizons: 1, 3, 6, and 12 months ahead. It compares the seven different models so anyone can determine if the *extra complexity improves the forecasts.*
+
+The Analysis has to deal with two complications. First, the COVID pandemic wiped out most of PDX's traffic in spring 2020, and didn't fully recover until about 2023. Second, data gets published late. Passenger counts are published about 3 months after the recorded month has passed, while the predictors get published almost immediately. Every model is built so that is only uses information that a forecaster would realistically have had on the day the forecast was made. 
+
+# Data
+
+## Target Variable
+The target variable data comes from the Bureau of Transportation Statistics (BTS) **T-100 Domestic-Market (All Carrier)** dataset, which records the number of passengers carried by every U.S. airlines each month. For this report I downloaded the yearly files for 2005-2026 and:
+
+1. kept flights departing from PDX, so the series only counts boardings at Portland,
+2. kept scheduled and charter passenger services, and dropped cargo-only service classes, which carry no passengers.
+3. summed passengers across all airlines and destinations within each month.
+
+The results is a complete, regularly spaced series of 259 observations from January 2005 to July 2026. Due to the size of the seasonal swings that grow with the level of traffic, I model passenger counts with the **natural log**. On the log scale, seasonal effects and COVID become percentage changes, and forecasts are converted back to passenger counts at the end.
+
+## Predictors
+
+Four external series were chosen because each has a plausible link to air travel demand and is published quickly enough to be useful:
+
+| Predictor | Source | Why it might matter | Transform |
+|------------------|------------------|------------------|------------------|
+| Jet fuel price (U.S. Gulf Coast kerosene-type, \$/gal) | FRED (DJFUELUSGULF) | Fuel is airlines' largest variable cost and feeds into fares | log |
+| Portland–Vancouver–Hillsboro unemployment rate (not seasonally adjusted) | FRED / BLS (PORT941UR) | Local labor market health drives leisure and business travel | log |
+| Portland–Vancouver–Hillsboro nonfarm payrolls | FRED / BLS (PORT941NA) | Alternative local-economy measure | year-over-year % change |
+| Expected change in personal finances ("Relative") | University of Michigan Surveys of Consumers, Table 8 | Household confidence affects discretionary trips | level (index) |
+
+The unemployment series had one missing month (October 2025), which I filled using ARIMA interpolation. Ticket prices and airline seat capacity were deliberately left out. Both prices and capacity are set by airlines in response to expected demand, so using them to predict demand would be circular. Using Jet fuel prices was used to indirectly predict demand off prices. The idea was that if jet fuel prices increased by so much, airlines would pass that cost to passengers. I could use this to measure how sensitive flyers are to ticket prices. 
+
+
+## Publication lags and the "ragged edge"
+
+The predictors do not all become available at the same time. Passenger counts are published about **three months** after the month they describe; fuel prices and the Michigan survey are available within the month; local unemployment and payrolls arrive about **one month** later. At any forecast date, the end of the dataset is therefore "ragged": predictors extend a few months past the last passenger observation.
+
+To prevent the models from using information they would not have had, each predictor enters each horizon's model only at or beyond a minimum lag:
+
+$$\text{minimum lag} = \max(0,\; h - 3 + \text{publication delay})$$
+
+```{r}
+#| label: tbl-lags
+#| tbl-cap: "Minimum lag (months) at which each predictor may enter, by forecast horizon"
+expand_grid(tibble(predictor = c("Fuel price", "Sentiment", "Unemployment", "Payrolls"),
+                   delay = c(0, 0, 1, 1)),
+            h = c(1, 3, 6, 12)) |>
+  mutate(min_lag = pmax(0, h - 3 + delay)) |>
+  select(-delay) |>
+  pivot_wider(names_from = predictor, values_from = min_lag) |>
+  rename(`Horizon (months)` = h) |>
+  kable(booktabs = TRUE)
+```
+
+For example, a 12-month forecast may use fuel prices from 9 or more months before the target month, and unemployment from 10 or more months before. A simple test kept every model real: *could a forecaster standing at the forecast origin have known this number?* Horizons of 1 and 3 months are effectively "nowcasts" of months that have already happened but have not been published; horizons of 6 and 12 months are true forecasts of the future.
+
+# Exploring the Series
+
+```{r}
+#| label: fig-time
+#| fig-cap: "Monthly domestic passengers boarding at PDX, January 2005 to July 2026. The shaded band marks the COVID-19 disruption (March 2020 to June 2021)."
+#| fig-height: 2.8
+pdx_monthly |>
+  mutate(date = as.Date(date)) |>
+  ggplot(aes(date, PASSENGERS)) +
+  annotate("rect", xmin = as.Date("2020-03-01"), xmax = as.Date("2021-06-30"),
+           ymin = -Inf, ymax = Inf, alpha = 0.15, fill = "firebrick") +
+  geom_line(linewidth = 0.4) +
+  scale_y_continuous(labels = label_number(scale = 1e-3, suffix = "k")) +
+  labs(x = NULL, y = "Passengers")
+```
+
+@fig-time tells most of the story. Traffic grew steadily through 2019 with a strong, regular seasonal cycle, collapsed in spring 2020, and climbed back over 2021–2023. Three features shape every modeling choice that follows.
+
+**Strong, stable seasonality.** @fig-season overlays each year's monthly pattern. Every year peaks in July–August and bottoms out in January–February, and the shape barely changes from year to year (2020 and 2021 are the obvious exceptions). This is why "same month last year" turns out to be such a strong benchmark.
+
+```{r}
+#| label: fig-season
+#| fig-cap: "Seasonal plot of log passengers: each line is one year."
+#| fig-height: 2.8
+pass_data |>
+  gg_season(log_pass, labels = "none") +
+  labs(x = NULL, y = "log(passengers)")
+```
+
+**Decomposition.** A robust STL decomposition (@fig-stl) separates the log series into a smooth trend, a seasonal component and a remainder. The trend captures long-run growth and the COVID collapse; the seasonal component is large and steady; and the remainder is small except around 2020–2021. One caution: STL smooths in both directions, so the COVID shock also bleeds into the remainder for a few months before March 2020 and after mid-2021. Because of this artifact, I did not use the STL remainder to date the COVID phases (see below).
+
+```{r}
+#| label: fig-stl
+#| fig-cap: "Robust STL decomposition of log passengers."
+#| fig-height: 4
+autoplot(stl_comp) + labs(x = NULL, title = NULL, subtitle = NULL)
+```
+
+**Autocorrelation.** The autocorrelation function of log passengers (@fig-acf) decays slowly, with local peaks at lags 12, 24 and 36. The slow decay reflects the trend and the persistence of the COVID shock; the spikes at multiples of 12 confirm the annual cycle. Both point toward a seasonally differenced model, which is what the ARIMA selection ended up choosing.
+
+```{r}
+#| label: fig-acf
+#| fig-cap: "Autocorrelation function of log passengers."
+#| fig-height: 2.4
+pass_data |> ACF(log_pass, lag_max = 36) |> autoplot() + labs(title = NULL)
+```
+
+## Handling COVID-19
+
+COVID is the largest event in the data, and it cannot simply be deleted: removing 16 months would break the regular monthly spacing that time-series models need. Instead, I measured the disruption directly by comparing each month of 2020–2022 with the same month of 2019 (@fig-ratio) and used that comparison to define four phases, each represented by an indicator ("dummy") variable:
+
+| Phase    | Months                    | Traffic vs. same month of 2019          |
+|-------------------|----------------------|--------------------------------|
+| Onset    | March 2020                | Partial month: travel stopped mid-month |
+| Collapse | April–June 2020           | The trough                              |
+| Plateau  | July 2020 – February 2021 | Stuck at a fraction of normal           |
+| Recovery | March – June 2021         | Rapid rebound until stable         |
+
+```{r}
+#| label: fig-ratio
+#| fig-cap: "PDX passengers relative to the same month of 2019. Dashed line = full recovery."
+#| fig-height: 2.4
+covid_ratio |>
+  mutate(date = as.Date(date)) |>
+  ggplot(aes(date, ratio_2019)) +
+  geom_hline(yintercept = 1, linetype = "dashed", colour = "grey50") +
+  geom_line(linewidth = 0.5) +
+  geom_point(size = 0.8) +
+  scale_y_continuous(labels = label_percent()) +
+  labs(x = NULL, y = "Share of 2019 traffic")
+```
+
+Dummy Variables must abide by two rules. First, **they all end before the evaluation period begins** (April 2022). An earlier version included a "late recovery" dummy that ran into the evaluation window, and it produced and over compensated and produced a forecast in the millions, because the model had no way to know the dummy's future value. Second, every model sees the pandemic in its training data, so no model is ever scored on the pandemic months.
+
+In the full-sample ARIMA model, the estimated effects are large and sensible, relative to what the model would otherwise predict, traffic was about `r ce("covid_collapse")` during the collapse, `r ce("covid_plateau")` during the plateau, and `r ce("covid_recovery")` during the recovery phase.
+
+# Models
+
+Seven models were estimated. All except lasso and ridge were fitted with the `fable` package in R.
+
+**1. Benchmarks: seasonal naive, mean, and random walk with drift.** The seasonal naive (SNAIVE) model forecasts each month as the value from the same month one year earlier. Mean and drift benchmarks were also computed, but SNAIVE was by far the strongest of the three, so it serves as the benchmark throughout. These models have no parameters to tune.
+
+**2. ARIMA with COVID dummies (univariate).** A regression of log passengers on the four COVID dummies, with ARIMA errors. The ARIMA orders were selected automatically by minimizing the corrected Akaike information criterion (AICc), separately in every training window. On the full sample, the selected model is `r fabletools::model_sum(arima_full$arima[[1]])`: the seasonal difference handles the annual cycle, and the AR and MA terms capture month-to-month persistence.
+
+**3. ETS (univariate).** Exponential smoothing, with the error, trend and seasonal components chosen automatically by AICc. The full-sample choice is `r fabletools::model_sum(ets_full$ets[[1]])`. ETS cannot include outside variables, so unlike ARIMA it **cannot use the COVID dummies**: it must absorb the pandemic into its estimates of the level, trend and error variance.
+
+**4. Dynamic regressions (outside information).** ARIMA-error regressions that add the economic predictors to the COVID dummies. Because predictors may only enter at their minimum lag, I estimated **one model per horizon** (a "direct" approach). For example, the 6-month model uses fuel and sentiment lagged 3 months and unemployment lagged 4. Two versions were run: one with the unemployment rate, and one with payroll growth in its place. ARIMA orders were again chosen by AICc.
+
+**5. Lasso and 6. Ridge regressions (outside information).** Penalized linear regressions that can handle many candidate predictors at once. For each horizon, the feature set contains:
+
+- 12 lags of year-over-year passenger growth, starting at lag *h*;
+- 12 lags of each predictor, starting at its minimum lag (48 features);
+- 11 month dummies;
+- the four COVID dummies, plus versions lagged 12 months to capture the "base effect" when growth is measured against a pandemic month.
+
+The target is **year-over-year growth** in log passengers (this month versus the same month last year), and forecasts are converted back to passengers by applying the predicted growth to last year's count. This choice matters, because an earlier version that modeled the *log level* was biased downward by about 75,000 passengers a month, because the penalty pulled forecasts toward the older, lower average traffic level. With the growth target, maximum shrinkage simply reproduces the SNAIVE forecast, so the penalized models can only depart from the benchmark when the data justify it.
+
+Both methods minimize squared errors plus a penalty on the size of the coefficients. Lasso's penalty (absolute values) sets weak coefficients exactly to zero and so selects features, while ridge's penalty (squares) shrinks all coefficients without eliminating any. 
+
+**Tuning:** the penalty strength $\lambda$ was chosen once per horizon and method from a grid of 80 values on a log scale, by fitting on 2005–2016 and choosing the $\lambda$ with the lowest RMSE from 2017–2019. This validation period is deliberately pre-pandemic, so the penalty is not tuned to the most abnormal stretch in the data. $\lambda$ was then held fixed in the cross-validation, while the coefficients were re-estimated at every origin. The COVID columns are never penalized, so the model can always account for the pandemic fully.
+
+# Evaluation Design
+
+**Time-series cross-validation.** All models were evaluated with an **expanding window**. The first training sample runs from January 2005 to March 2022; each subsequent window adds one month, up to the end of the data. From each window, every model forecasts up to 12 months ahead, and forecasts are scored at horizons of 1, 3, 6 and 12 months. The evaluation period covers forecasts for April 2022 through July 2026, `r n_test` out of `r n_total` months, or `r percent(n_test / n_total, accuracy = 0.1)` of the sample. The number of scored forecasts falls with the horizon (52 at one month, 41 at twelve), because longer-horizon forecasts from the latest origins have no actual value yet.
+
+I chose an expanding rather than a rolling window because PDX's seasonal pattern is very stable, so older years remain informative; and because a rolling window short enough to drop early data would leave the pandemic months as a large share of each training sample. The expanding window keeps as the series normal history in every sample as possible.
+
+**Point-forecast metrics.** The primary metric is **RMSE** (root mean squared error), because large misses are disproportionately costly for an airport, for example an understaffed checkpoint on a peak weekend. **MAE** (mean absolute error) is reported as a second, outlier-robust measure, and **ME** (mean error, actual minus forecast) measures bias: positive means under-forecasting. 
+
+**Interval metrics.** Forecast intervals are evaluated with **coverage** (the share of actual values inside the 80% interval) and the **Winkler score**, which rewards narrow intervals but adds a penalty whenever the actual value falls outside. Intervals assume normally distributed errors on the log scale. For this report, my Lasso and ridge models produce point forecasts only, so they are excluded from the interval evaluation.
+
+**Significance.** A **Diebold–Mariano (DM) test** compares the best model at each horizon with the SNAIVE benchmark, using squared-error loss to match RMSE.
+
+# Results
+
+## Point forecast accuracy
+
+```{r}
+#| label: tbl-rmse
+#| tbl-cap: "Cross-validated RMSE by horizon (passengers per month). Lower is better."
+all_acc |>
+  mutate(.model = model_label[.model]) |>
+  select(.model, h, RMSE) |>
+  pivot_wider(names_from = .model, values_from = RMSE) |>
+  arrange(h) |>
+  kable(digits = 0, format.args = list(big.mark = ","), booktabs = TRUE)
+```
+
+```{r}
+#| label: tbl-rel
+#| tbl-cap: "RMSE and MAE relative to the SNAIVE benchmark (below 1 = better than the benchmark)."
+all_acc |>
+  select(.model, h, RMSE, MAE) |>
+  group_by(h) |>
+  mutate(RMSE = RMSE / RMSE[.model == "snaive"],
+         MAE  = MAE  / MAE[.model == "snaive"]) |>
+  ungroup() |>
+  filter(.model != "snaive") |>
+  mutate(.model = model_label[.model]) |>
+  pivot_longer(c(RMSE, MAE), names_to = "metric") |>
+  pivot_wider(names_from = .model, values_from = value) |>
+  arrange(metric != "RMSE", h) |>
+  kable(digits = 2, booktabs = TRUE)
+```
+
+@tbl-rmse and @tbl-rel give the horse race. Three patterns stand out.
+
+**The benchmark is the model to beat, and it usually wins.** At 3 and 6 months, the SNAIVE forecast has the lowest RMSE of all seven methods. The closest challenger at 3 months is ARIMA (`r worse("arima", 3)` worse on RMSE, though `r better("arima", 3, "MAE")` better on MAE).
+
+**Different models win at the short and long ends.** For a one month forecast, ETS is the most accurate model (`r better("ets", 1)` lower RMSE than the benchmark), with ARIMA close behind (`r better("arima", 1)` on RMSE, `r better("arima", 1, "MAE")` on MAE). At twelve months ahead, lasso is the clear winner: `r better("lasso", 12)` lower RMSE and `r better("lasso", 12, "MAE")` lower MAE than the benchmark. Lasso is the only model that beats the benchmark at the long horizon, and it is also the only model whose advantage grows with the horizon.
+
+**Why lasso wins at twelve months, and what it is *not* telling us.** It would be natural to credit the economic indicators, but the selected coefficients (Appendix B) say otherwise. Fitted on the full sample, the 12-month lasso shrinks every economic predictor to zero except one consumer-sentiment lag whose coefficient is practically zero. The only terms left are the unpenalized intercept and COVID dummies. For a future month, then, the lasso forecast is essentially *last year's same month, grown by the average year-over-year growth rate*. That beats SNAIVE for two reasons. First, the growth adjustment matters in a period when traffic was still rising. Second, the lasso forecast is a plain back-transform of the log forecast, while fable's SNAIVE forecast mean is bias-adjusted using an error variance inflated by the pandemic, which pushes SNAIVE's forecasts upward. The cross-validation refits lasso at each origin, so the coefficients in individual windows can differ slightly, but the full-sample result is clear, the penalty judged the economic lag's benefit was not worth their cost.
+
+**Some models break down badly at longer horizons.**
+
+- *ETS* is excellent at one month but `r worse("ets", 12)` worse than the benchmark at twelve. The full-sample model is ETS(A,Ad,A), with a damped trend, but the parameters show the trend is not the problem. The trend and seasonal smoothing parameters are essentially zero, while the level parameter is almost exactly 1 ($\alpha \approx 0.999$). The level therefore behaves like a random walk, it jumps fully to each new month. Because ETS cannot use COVID dummies, the pandemic's swings end up in its error variance ($\sigma^2 \approx 0.033$ on the log scale, roughly an 18% standard error per month), and with a random-walk level that variance compounds with every step ahead. Two things follow. The intervals grow with the horizon (see @tbl-int), and, because fable converts log forecasts back to passengers with a bias adjustment that grows with the variance, the point forecasts are inflated more and more at longer horizons. ARIMA, which is told when the pandemic happened, degrades far less.
+- *Ridge* at three months is `r worse("ridge", 3)` worse than the benchmark. Its tuned penalty at that horizon was very small (see the Appendix), so it kept all \~80 features with almost no shrinkage, and overfit.
+- *The dynamic regressions* never beat the benchmark. Adding lagged economic predictors to the ARIMA framework made forecasts worse at every horizon beyond one month. The payroll version performs especially poorly at three months, likely because year-over-year payroll growth swung wildly in 2021–22 (job losses in 2020 created huge "growth" a year later), which distorts the estimated relationship.
+
+```{r}
+#| label: tbl-bias
+#| tbl-cap: "Mean error by horizon. Positive = forecasts too low."
+#| eval: !expr '"ME" %in% names(all_acc)'
+all_acc |>
+  mutate(.model = model_label[.model]) |>
+  select(.model, h, ME) |>
+  pivot_wider(names_from = .model, values_from = ME) |>
+  arrange(h) |>
+  kable(digits = 0, format.args = list(big.mark = ","), booktabs = TRUE)
+```
+
+**Bias.** @tbl-bias reports the average error.
+
+- **The SNAIVE forecast over-forecasts** at every horizon, by `r fmt_k(-me("snaive", 1))` to `r fmt_k(-me("snaive", 12))` passengers a month on average. That is surprising for a model that copies last year during a period of growth, and the cause is technical. Fable converts log forecasts back to passengers with a bias adjustment that grows with each model's estimated error variance. SNAIVE's variance is inflated by the pandemic, so the adjustment pushes its forecasts up.
+- **ARIMA under-forecasts,** and increasingly so with the horizon: by `r fmt_k(me("arima", 1))` at one month and `r fmt_k(me("arima", 12))` at twelve. The selected model is seasonally differenced with no constant, so it carries forward last year's pattern but not the continued growth in traffic, and the shortfall accumulates the further ahead it forecasts. Adding a drift term is a natural refinement.
+
+For a planner, the direction matters as much as the size: ARIMA's errors would lead to slightly under-staffing in a growing market, while SNAIVE's would lead to slight over-preparation.
+
+## Interval forecasts
+
+```{r}
+#| label: tbl-int
+#| tbl-cap: "80% interval evaluation: coverage (target 0.80), average width and Winkler score (lower is better)."
+#| eval: !expr 'exists("interval_eval")'
+interval_eval |>
+  mutate(.model = coalesce(model_label[.model], .model)) |>
+  select(Model = .model, h, Coverage = coverage, `Avg. width` = avg_width, Winkler = winkler) |>
+  arrange(h, Winkler) |>
+  kable(digits = c(0, 0, 2, 0, 0), format.args = list(big.mark = ","), booktabs = TRUE)
+```
+
+@tbl-int evaluates the 80% intervals of the models that produce them, and here the ranking is very different from the point-forecast horse race.
+
+**The benchmark's intervals are uninformative.** SNAIVE's 80% intervals contained the actual value in every single evaluation month (coverage of 1.00 at all four horizons), only because the spread is enormous. with on average about `r fmt_k(iv("snaive", 6, "avg_width"))` passengers wide, more than a typical month's entire traffic. SNAIVE has no way to separate the pandemic from normal variation, so its error variance is estimated from training errors that include the 2020–21 swings. An interval that wide is "right" by construction and useless for planning. ETS has the same problem, and worse at long horizons: also 100% coverage, with average width growing from `r fmt_k(iv("ets", 1, "avg_width"))` at one month to `r fmt_k(iv("ets", 12, "avg_width"))` at twelve.
+
+**The models with COVID dummies give useful ranges.** ARIMA's intervals are roughly a quarter as wide as SNAIVE's (`r fmt_k(iv("arima", 1, "avg_width"))` to `r fmt_k(iv("arima", 12, "avg_width"))`), and still cover the actual value `r percent(iv("arima", 1, "coverage"))` to `r percent(iv("arima", 3, "coverage"))` of the time. ARIMA has the lowest Winkler score at 1, 3 and 6 months, and at 12 months it is essentially tied with the unemployment-based dynamic regression (`r fmt_k(iv("dynreg", 12, "winkler"))` vs. `r fmt_k(iv("arima", 12, "winkler"))`). The dynamic regressions have the coverage closest to the 80% target (`r percent(iv("dynreg", 1, "coverage"), accuracy = 1)` at one month), because their intervals are slightly narrower.
+
+Every model over-covers (coverage above 0.80), so even the best intervals are somewhat conservative. That is expected: the pandemic months remain in every training sample and widen every model's error variance to some degree. The practical conclusion is important for a planner: **explicitly modeling COVID barely changed the point forecasts' accuracy, but it made the uncertainty ranges about four times more informative.**
+
+## Is any improvement statistically significant?
+
+```{r}
+#| label: tbl-dm
+#| tbl-cap: "Diebold–Mariano tests of the best model at each horizon against the SNAIVE benchmark (squared-error loss). Negative DM = the model had smaller errors."
+dm_results |>
+  select(Model = model, h, n, DM, `p-value` = p_value) |>
+  kable(digits = 3, booktabs = TRUE)
+```
+
+@tbl-dm tests the two horizons where a model beat the benchmark (at 3 and 6 months, the benchmark itself was best, so there is nothing to test). Both statistics are negative, meaning ETS and Lasso had smaller squared errors, but neither is close to being statistically significant. ETS at one month (DM = `r round(dmv(1, "DM"), 2)`, p = `r round(dmv(1, "p_value"), 2)`) and lasso at twelve months (DM = `r round(dmv(12, "DM"), 2)`, p = `r round(dmv(12, "p_value"), 2)`).
+
+This does not mean the models are no better than the benchmark, it means four years of monthly forecasts doesn't include enough evidence to be sure. With roughly 40–50 forecasts per horizon, overlapping multi-step forecasts, and a test period that begins in the middle of the recovery, the DM test has limited power. A 16% reduction in RMSE that is not yet significant is still the strongest result in this study, and it is worth re-testing as data grows.
+
+## Residual diagnostics
+
+```{r}
+#| label: tbl-lb
+#| tbl-cap: "Ljung–Box tests on full-sample residuals (24 lags)."
+arima_dof <- tidy(arima_full) |> filter(str_detect(term, "^(ar|ma|sar|sma)\\d")) |> nrow()
+lb_tbl <- bind_rows(
+  arima_full |> augment() |> features(.innov, ljung_box, lag = 24, dof = arima_dof),
+  ets_full   |> augment() |> features(.innov, ljung_box, lag = 24)
+)
+lb_tbl |>
+  rename(Model = .model, `LB statistic` = lb_stat, `p-value` = lb_pvalue) |>
+  kable(digits = 3, booktabs = TRUE)
+```
+
+Ljung–Box tests check whether the full-sample residuals still contain autocorrelation that a better model could exploit. The results split. **ARIMA fails** (p \< 0.001) showing some structure is left over. **ETS passes** (p = `r round(lb_tbl$lb_pvalue[lb_tbl$.model == "ets"], 2)`), but this is less reassuring than it sounds. With a level that resets almost fully each month ($\alpha \approx 1$), ETS absorbs the pandemic into its level rather than its residual pattern. Its residuals are uncorrelated, but very large, which is exactly what produced its oversized intervals. The lasso's in-sample residuals also fail the test (Q = 87.0, p \< 0.001), largely because a year-over-year growth target makes a one-month surprise reappear, with the opposite sign, twelve months later.
+
+None of these results undermines the out-of-sample evaluation, which measures forecast accuracy directly. A failed Ljung–Box test means a model *could* be improved, not that it forecasts badly. The ARIMA fails the test yet produces the best intervals in the study. The residual plots in the Appendix also show heavy tails around 2020–21. This matters for the intervals: a normal distribution assumes extreme errors are rare, so the true chance of a large surprise is somewhat higher than the 80% intervals imply.
+
+# Final Forecast
+
+For the final forecast, every selected model was re-estimated on the full sample, January 2005 to July 2026. The choice at each horizon combines the point and interval evaluations:
+
+- **1 and 3 months: ARIMA with COVID dummies.** On point accuracy, ARIMA is statistically indistinguishable from the best model at these horizons (RMSE `r round(rel("arima", 1), 2)` and `r round(rel("arima", 3), 2)` relative to the benchmark, and the best MAE at both), and its intervals are far better: the lowest Winkler score, with ranges about a quarter as wide as the benchmark's and ETS's. Where point accuracy was effectively tied, I chose the model whose uncertainty ranges were tighter and more reliable, information a planner could use.
+- **6 months: SNAIVE.** It was the most accurate model at this horizon by a clear margin, so it is kept despite its wide intervals.
+- **12 months: lasso.** It had the lowest RMSE and MAE at this horizon (although, as discussed, its edge comes from growth and level effects rather than from the economic indicators).
+
+```{r}
+#| label: tbl-final
+#| tbl-cap: "Final forecasts with 80% intervals."
+final_forecast |>
+  mutate(Month = format(date), Model = model_label[.model]) |>
+  select(Month, h, Model, Forecast = forecast, `Lower 80%` = lower80, `Upper 80%` = upper80) |>
+  kable(digits = 0, format.args = list(big.mark = ","), booktabs = TRUE)
+```
+
+```{r}
+#| label: fig-final
+#| fig-cap: "Recent PDX traffic (line) with the final point forecasts and 80% intervals."
+#| fig-height: 2.6
+ggplot() +
+  geom_line(data = pass_data |> filter(date >= yearmonth("2023 Jan")) |> mutate(date = as.Date(date)),
+            aes(date, PASSENGERS), linewidth = 0.4) +
+  geom_pointrange(data = final_forecast |> mutate(date = as.Date(date)),
+                  aes(date, forecast, ymin = lower80, ymax = upper80),
+                  colour = "steelblue4", size = 0.3) +
+  scale_y_continuous(labels = label_number(scale = 1e-3, suffix = "k")) +
+  labs(x = NULL, y = "Passengers")
+```
+
+**How the intervals were built.** For ARIMA and the SNAIVE model, intervals come from each model's estimated forecast distribution (normal on the log scale). ARIMA's future COVID dummies are set to zero, since the pandemic phases ended in 2021. Lasso has no built-in distribution, so its interval is a normal approximation on the log scale: the forecast plus or minus 1.28 times the root mean squared *log* forecast error that lasso achieved at the 12-month horizon in the cross-validation, converted back to passengers. That interval therefore reflects lasso's actual post-2022 accuracy.
+
+**Reading the table.** The ARIMA ranges for August and October 2026 are the most informative: in the cross-validation, intervals of this kind contained the actual value 87–96% of the time, so if anything they are slightly conservative. The SNAIVE range for January 2027 is much wider and should be read as very conservative, because it carries pandemic-era variability that is unlikely to repeat; in the cross-validation, such intervals never missed. The lasso range for July 2027 reflects lasso's actual 12-month accuracy since 2022. The point forecasts themselves follow PDX's familiar seasonal pattern, with July 2027 near the summer peak and January 2027 near the winter low.
+
+# Limitations and Next Steps
+
+- **Hindsight in the COVID dummies.** The phase dates were chosen after the fact, using data a forecaster in 2020 would not have had. This affects how the pandemic months are modeled in training, but no evaluated forecast relies on future dummy values, since all dummies end before April 2022.
+- **A short and unusual test period.** Four years of forecasts, starting in the middle of the recovery, is a demanding test and gives the DM test low power. The supplementary result to run next is the same comparison restricted to forecasts for 2023 onward, once traffic had stabilized.
+- **No model anticipates new shocks.** All forecasts and intervals assume that the next year resembles 2022–2026. A recession, a pandemic, or a major carrier cutting service at PDX would fall outside them.
+- **A calm validation period for the penalized models.** Lasso and ridge penalties were tuned on 2017–2019, a stable stretch in which trend growth alone forecasts well. The economic indicators may prove more valuable in periods of economic stress, which that validation window did not include.
+- **Model combination.** ARIMA and SNAIVE have complementary strengths (ARIMA at short horizons, SNAIVE at medium ones). An average of the two is a cheap way to hedge, and forecast combinations often beat their components.
+
+The broad lesson is one that recurs throughout applied forecasting, when a series has a stable, dominant seasonal pattern, simple rules are hard to beat, and the value of more sophisticated models lies in details. Unfortunately as well, the lagged economic indicators, at least the four tested here, did not add forecasting power for PDX.
+
+{{< pagebreak >}}
+
+# Appendix {.unnumbered}
+
+## A. Tuned penalty values {.unnumbered}
+
+```{r}
+#| eval: !expr 'exists("lambda_tbl")'
+lambda_tbl |>
+  pivot_wider(names_from = method, values_from = lambda) |>
+  rename(`Horizon (months)` = h, Lasso = lasso, Ridge = ridge) |>
+  kable(digits = 4, booktabs = TRUE,
+        caption = "Penalty strength (lambda) chosen on the 2017-2019 validation period")
+```
+
+A ridge $\lambda$ at the top of the grid means maximum shrinkage: all feature weights are essentially zero, and the forecast reduces to last year's level plus average growth (plus the unpenalized COVID terms).
+
+## B. Features selected by the 12-month lasso {.unnumbered}
+
+```{r}
+#| eval: !expr 'exists("lasso_coefs")'
+lasso_coefs |>
+  arrange(desc(abs(coef))) |>
+  kable(digits = 4, booktabs = TRUE,
+        caption = "Nonzero coefficients of the 12-month lasso, fitted on the full sample")
+```
+
+The COVID terms are left unpenalized by design, so they always appear. They are not "selected." Their signs follow the growth target: growth was sharply negative during the collapse and plateau (compared with the same month of 2019), and the 12-month-lagged dummies are mostly positive, because growth measured *against* a pandemic month looks artificially high (the base effect). Among the 79 candidate features, the only penalized term with a nonzero coefficient is sentiment lagged 20 months, and its coefficient is effectively zero. In other words, at the 12-month horizon the lasso penalty found that no fuel, unemployment, payroll or sentiment lag improved validation forecasts enough to justify its cost.
+
+## C. ARIMA coefficients and residuals {.unnumbered}
+
+```{r}
+tidy(arima_full) |>
+  select(Term = term, Estimate = estimate, `Std. error` = std.error, `p-value` = p.value) |>
+  kable(digits = 3, booktabs = TRUE,
+        caption = "Full-sample ARIMA with COVID dummies: coefficient estimates")
+```
+
+```{r}
+#| fig-cap: "Residual diagnostics for the full-sample ARIMA model."
+#| fig-height: 3.5
+arima_full |> gg_tsresiduals()
+```
+
+## D. Model development notes {.unnumbered}
+
+- **COVID dating.** A robust STL remainder with a 3-standard-deviation rule first flagged months as early as September 2019 and as late as August 2021, an artifact of STL's two-sided smoothing. The ratio-to-2019 comparison was used instead.
+- **Late-recovery dummy removed.** A fifth dummy for July 2021 onward overlapped the evaluation window and produced explosive forecasts; it was dropped.
+- **Lasso target.** The log-level lasso had a mean error of about +75,000 passengers per month at six months; switching to year-over-year growth removed the level bias.
+- **Fuel price transform.** Fuel prices enter in logs, so coefficients are interpretable as responses to percentage changes in price.
+
+## E. Reproducibility {.unnumbered}
+
+All code and data are in the public GitHub repository: https://github.com/brycecrawford/Forecasting_Project_Crawford. Running `clean_data.R` reads the raw files in `Data/`, rebuilds every model and saves `output/results.rds`, which this report reads.
